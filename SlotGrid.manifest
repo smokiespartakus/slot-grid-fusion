@@ -1,0 +1,13 @@
+{
+	"autodeskProduct": "Fusion360",
+	"type": "addin",
+	"id": "f366bf38-3e7a-45be-aa1c-54b82df1fe77",
+	"author": "",
+	"description": {
+		"": "Cuts a row of vertical rounded slots through selected flat or cylindrical walls, keeping a solid margin along the edges."
+	},
+	"version": "0.2.0",
+	"runOnStartup": true,
+	"supportedOS": "windows|mac",
+	"editEnabled": true
+}
