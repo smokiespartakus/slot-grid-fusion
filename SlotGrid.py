@@ -1,8 +1,9 @@
 """Slot Grid - Fusion add-in.
 
 Cuts a row of vertical rounded slots through the walls you select. Works on
-flat and cylindrical faces. A solid margin is kept along every edge of a face,
-and every slot is as tall as that margin allows.
+flat and cylindrical faces, and runs on across faces that are tangent to each
+other. A solid margin is kept along every edge of a wall, and every slot is as
+tall as that margin allows.
 
 The outline and slot maths live in slotcore.py. This file reads faces from
 Fusion, measures the wall behind them, and cuts the result.
@@ -34,8 +35,10 @@ _ui = None
 _handlers = []
 
 # Last-used settings, so the dialog reopens with what you used before (cm).
-_last = {'width': 1.0, 'rib': 0.5, 'margin_h': 0.5, 'margin_v': 0.5,
-         'full': True, 'radius': 0.2, 'turn': False, 'preview': True}
+_last = {'by_count': True, 'count': 3, 'width': 1.0, 'rib': 0.5,
+         'margin_h': 0.5, 'margin_v': 0.5,
+         'full': True, 'radius': 0.2, 'turn': False, 'tangent': True,
+         'preview': True}
 
 
 def _version():
@@ -53,23 +56,8 @@ def _version():
 # Small vector helpers on plain tuples
 # --------------------------------------------------------------------------
 
-def _add(a, b, s=1.0):
-    return (a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s)
-
-
-def _dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def _cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0])
-
-
-def _norm(a):
-    n = math.sqrt(_dot(a, a))
-    return (a[0] / n, a[1] / n, a[2] / n)
+_add, _dot, _cross, _norm = (slotcore.add, slotcore.dot, slotcore.cross,
+                             slotcore.norm)
 
 
 def _pt(a):
@@ -117,6 +105,14 @@ class _Patch:
         if not self.round:
             self.n = (n[0] * self.sign, n[1] * self.sign, n[2] * self.sign)
 
+    def normal_at(self, p):
+        """Direction out of the material at a point on the wall."""
+        if not self.round:
+            return self.n
+        d = _add(p, self.origin, -1.0)
+        d = _norm(_add(d, self.axis, -_dot(d, self.axis)))
+        return tuple(self.sign * k for k in d)
+
     def same_wall(self, other):
         if self.body != other.body or self.round != other.round:
             return False
@@ -131,10 +127,92 @@ class _Patch:
                 math.sqrt(_dot(off, off)) < 1e-4)
 
 
-def _collect(sel):
-    """Group the selected faces into patches, in their own component's
-    coordinates."""
-    patches, seen = [], []
+def _strokes(edge):
+    ev = edge.evaluator
+    ok, t0, t1 = ev.getParameterExtents()
+    ok2, pts = ev.getStrokes(t0, t1, STROKE_TOL) if ok else (False, [])
+    if not ok or not ok2:
+        raise slotcore.SlotError('An edge of the face could not be read.')
+    return [_tup(p) for p in pts]
+
+
+def _is_line(edge):
+    return edge.geometry.curveType == adsk.core.Curve3DTypes.Line3DCurveType
+
+
+def _edges(patch):
+    """{edge id: [edge, number of times the patch uses it]}"""
+    uses = {}
+    for face in patch.faces:
+        for loop in face.loops:
+            for co in loop.coEdges:
+                uses.setdefault(co.edge.tempId, [co.edge, 0])[1] += 1
+    return uses
+
+
+def _tangent(a, b, edge):
+    """True if the wall runs on smoothly from a to b across a straight edge
+    along the axis of the curve."""
+    if not (a.round or b.round) or not _is_line(edge):
+        return False
+    pts = _strokes(edge)
+    along = _norm(_add(pts[-1], pts[0], -1.0))
+    if any(p.round and abs(_dot(p.axis, along)) < 1 - 1e-6 for p in (a, b)):
+        return False
+    return _dot(a.normal_at(pts[0]), b.normal_at(pts[0])) > 1 - 1e-5
+
+
+class _Group:
+    """Selected faces that get one continuous row. parts holds a _Patch for
+    each face, links how they connect: (part, part, shared point, edge id)."""
+
+    def __init__(self, parts, links=()):
+        self.parts = parts
+        self.links = list(links)
+        self.body = parts[0].body
+        self.axis = next((p.axis for p in parts if p.round), None)
+
+    def fits(self, other):
+        """Only curves with the same axis direction unroll together."""
+        return (self.body == other.body and
+                (not self.axis or not other.axis or
+                 abs(_dot(self.axis, other.axis)) > 1 - 1e-9))
+
+    def joined(self, other, link):
+        return _Group(self.parts + other.parts,
+                      self.links + other.links + [link])
+
+    def single(self):
+        """The group as one patch, if it is all one plane or cylinder."""
+        first = self.parts[0]
+        if not all(first.same_wall(p) for p in self.parts[1:]):
+            return None
+        whole = _Patch(self.body, first.faces[0])
+        whole.faces = [f for p in self.parts for f in p.faces]
+        return whole
+
+    def strip(self):
+        axis = self.axis
+        if next(c for c in axis if abs(c) > 1e-6) < 0:
+            axis = (-axis[0], -axis[1], -axis[2])
+        sheets = []
+        for p in self.parts:
+            edges = {k: _strokes(e) for k, (e, n) in _edges(p).items()
+                     if n == 1}
+            if p.round:
+                sheets.append(slotcore.Sheet(axis, p.origin, edges,
+                                            radius=p.radius, sign=p.sign))
+            else:
+                sheets.append(slotcore.Sheet(axis, p.origin, edges, n=p.n))
+        index = {id(p): i for i, p in enumerate(self.parts)}
+        return slotcore.Strip(sheets, [(index[id(a)], index[id(b)], pt, e)
+                                      for a, b, pt, e in self.links])
+
+
+def _collect(sel, tangent):
+    """Group the selected faces into walls, in their own component's
+    coordinates. See _join for tangent."""
+    parts = []
     for i in range(sel.selectionCount):
         face = adsk.fusion.BRepFace.cast(sel.selection(i).entity)
         if not face:
@@ -142,43 +220,62 @@ def _collect(sel):
         if face.assemblyContext:
             face = face.nativeObject
         body = face.body
-        if any(f.tempId == face.tempId and f.body == body for f in seen):
+        if any(p.faces[0].tempId == face.tempId and p.body == body
+               for p in parts):
             continue           # same face picked through two occurrences
-        seen.append(face)
-        new = _Patch(body, face)
-        for p in patches:
-            if p.same_wall(new):
-                p.faces.append(face)
-                break
-        else:
-            patches.append(new)
-    return patches
+        parts.append(_Patch(body, face))
+    return _join(parts, tangent)
+
+
+def _join(parts, tangent):
+    """Group single faces into walls. Faces on the same plane or cylinder that
+    share an edge always belong together. Faces that do not touch never do: a
+    slot that meets the divider between them would only be left out.
+
+    tangent: also join faces that run smoothly into each other
+    """
+    # Faces that share an edge and continue in each other.
+    same, smooth = [], []
+    edges = [_edges(p) for p in parts]
+    for i, a in enumerate(parts):
+        for j in range(i + 1, len(parts)):
+            b = parts[j]
+            if a.body != b.body:
+                continue
+            for key, (edge, _) in edges[i].items():
+                if key not in edges[j]:
+                    continue
+                if a.same_wall(b):
+                    same.append((a, b, _strokes(edge)[0], key))
+                elif tangent and _tangent(a, b, edge):
+                    smooth.append((a, b, _strokes(edge)[0], key))
+
+    groups = [_Group([p]) for p in parts]
+
+    def home(part):
+        return next(g for g in groups if any(p is part for p in g.parts))
+
+    for link in same + smooth:
+        a, b = home(link[0]), home(link[1])
+        if a is b:
+            a.links.append(link)
+        elif a.fits(b):
+            groups[groups.index(a)] = a.joined(b, link)
+            groups.remove(b)
+    return groups
 
 
 def _outline(patch):
     """Outline of the patch as closed 3D loops, plus the direction of its
     longest straight edge (or None). Edges used twice are not outline: they
     lie between two selected faces, or are the seam of a cylinder."""
-    uses = {}
-    for face in patch.faces:
-        for loop in face.loops:
-            for co in loop.coEdges:
-                edge = co.edge
-                uses.setdefault(edge.tempId, [edge, 0])[1] += 1
-
     lines, longest, along = [], 0.0, None
-    for edge, n in uses.values():
+    for edge, n in _edges(patch).values():
         if n != 1:
             continue
-        ev = edge.evaluator
-        ok, t0, t1 = ev.getParameterExtents()
-        ok2, pts = ev.getStrokes(t0, t1, STROKE_TOL) if ok else (False, [])
-        if not ok or not ok2:
-            raise slotcore.SlotError('An edge of the face could not be read.')
-        pts = [_tup(p) for p in pts]
+        pts = _strokes(edge)
         lines.append(pts)
-        if edge.geometry.curveType == \
-                adsk.core.Curve3DTypes.Line3DCurveType:
+        if _is_line(edge):
             ln = math.dist(pts[0], pts[-1])
             if ln > longest:
                 longest, along = ln, _norm(_add(pts[-1], pts[0], -1.0))
@@ -197,19 +294,19 @@ def _up(n, along):
     return _norm(_add(y, n, -_dot(y, n)))
 
 
-def _ray(patch, point, direction):
+def _ray(body, point, direction):
     """Distance through the material from a point on the wall, and the face
     where the ray leaves the body. (None, None) if nothing is hit."""
     skip = 0.001
     start = _add(point, direction, skip)
     hits = adsk.core.ObjectCollection.create()
-    found = patch.body.parentComponent.findBRepUsingRay(
+    found = body.parentComponent.findBRepUsingRay(
         _pt(start), _vec(direction),
         adsk.fusion.BRepEntityTypes.BRepFaceEntityType, -1, False, hits)
     best, face = None, None
     for i in range(found.count):
         f = adsk.fusion.BRepFace.cast(found.item(i))
-        if not f or f.body != patch.body:
+        if not f or f.body != body:
             continue
         d = _dot(_add(_tup(hits.item(i)), start, -1.0), direction)
         if d > 1e-5 and (best is None or d < best):
@@ -217,29 +314,108 @@ def _ray(patch, point, direction):
     return (None, None) if best is None else (best + skip, face)
 
 
-def _measure(patch, slots, locate):
-    """Wall thickness at every slot, and the typical one."""
-    samples, everything = [], []
+def _measure(body, slots, locate, part_of, bends=lambda s: False):
+    """Wall thickness at every slot, and the typical one for every part.
+    part_of gives the _Patch behind a slot; flat and round parts of a wall can
+    differ in thickness."""
+    samples, everything = [], {}
     for s in slots:
-        got, slanted = [], False
+        part, got, more = part_of(s), [], bends(s)
         for q in s.centreline():
-            d, back = _ray(patch, *locate(q))
+            d, back = _ray(body, *locate(q))
             if d is not None:
                 got.append(d)
-                slanted = slanted or not _parallel(patch, back)
-        everything += got
-        if slanted:
+                more = more or not _parallel(part, back)
+        everything.setdefault(part, []).extend(got)
+        if more:
             # The back is not parallel to the front: measure at the edge of
             # the slot too, so the cut always goes through.
             for q in s.rim():
-                d = _ray(patch, *locate(q))[0]
+                d = _ray(body, *locate(q))[0]
                 if d is not None:
                     got.append(d)
-        samples.append(got)
-    if not everything:
+        samples.append((part, got))
+    every = [d for got in everything.values() for d in got]
+    if not every:
         raise slotcore.SlotError('The wall thickness could not be measured.')
-    typical = slotcore.typical_thickness(everything)
-    return [slotcore.pick_depth(got, typical) for got in samples], typical
+    typical = {part: slotcore.typical_thickness(got or every)
+               for part, got in everything.items()}
+    return [slotcore.pick_depth(got, typical[part])
+            for part, got in samples], typical
+
+
+def _checked(slots, opts, width):
+    if slots:
+        return slots
+    if opts['by_count']:
+        raise slotcore.SlotError(
+            'No slots fit. They would be {:.2f} mm wide, and a slot has to be '
+            'taller than it is wide. Try more slots.'.format(width * 10))
+    raise slotcore.SlotError('No room for slots inside the margin.')
+
+
+def _span(wall, opts):
+    """The part of the wall that a set number of slots should fill."""
+    if not opts['by_count']:
+        return None
+    return slotcore.usable_span(wall, opts['count'], opts['rib'],
+                                opts['margin_h'], opts['margin_v'],
+                                opts['radius'])
+
+
+def _report(slots, opts):
+    """Note the slot width that was worked out, and columns without a slot."""
+    if not opts['by_count']:
+        return
+    opts['widths'].append(slots[0].width)
+    found = len({round(s.u, 6) for s in slots})
+    if found < opts['count']:
+        opts['note']('Only {} of {} slots fit. The outline or an opening is '
+                     'in the way.'.format(found, opts['count']))
+
+
+def _strip_cutters(group, opts):
+    """Cutters for a wall of several flat and round faces; see
+    _patch_cutters. The slots run along the axis of the curves."""
+    strip = group.strip()
+    strip.lay_out()
+    wall = strip.wall()
+    span = _span(wall, opts)
+    part = {id(s): p for s, p in zip(strip.sheets, group.parts)}
+
+    def locate(q):
+        p, n = strip.at(q)
+        return p, (-n[0], -n[1], -n[2])
+
+    def fit(depth):
+        width = opts['width']
+        if opts['by_count']:
+            width = slotcore.strip_width(strip, wall, opts['count'],
+                                         opts['rib'], opts['margin_h'], depth,
+                                         span)
+        slots = _checked(slotcore.strip_slots(
+            strip, wall, width, opts['rib'], opts['margin_h'],
+            opts['margin_v'], opts['radius'], depth, MAX_SLOTS, span),
+            opts, width)
+        return slots, _measure(group.body, slots, locate,
+                               lambda s: part[id(strip.sheet(s.u))],
+                               strip.bends)
+
+    # The spacing depends on how thick the curved walls are, so place the
+    # slots once to measure that, and then for real.
+    _, (_, typical) = fit(0.0)
+    curved = [d for p, d in typical.items() if p.round]
+    slots, (depths, _) = fit(max(curved or typical.values()))
+    _report(slots, opts)
+
+    cutters = []
+    for s, d in zip(slots, depths):
+        p, n = strip.at((s.u, 0.0))
+        axis = strip.sheets[0].axis
+        low, high = strip.reach(s, d)
+        cutters.append((s.profile(), (p, _cross(axis, n), axis, n),
+                        low - OVER, high + OVER))
+    return cutters
 
 
 def _patch_cutters(patch, opts):
@@ -247,13 +423,14 @@ def _patch_cutters(patch, opts):
     extruded from low to high along n, with frame = (origin, u, v, n)."""
     loops, along = _outline(patch)
 
-    def fit(wall, inner=None):
-        slots = slotcore.make_slots(wall, opts['width'], opts['rib'],
-                                    opts['margin_h'], opts['margin_v'],
-                                    opts['radius'], inner, MAX_SLOTS)
-        if not slots:
-            raise slotcore.SlotError('No room for slots inside the margin.')
-        return slots
+    def fit(wall, span, inner=None):
+        width = opts['width']
+        if opts['by_count']:
+            width = slotcore.slot_width(wall, opts['count'], opts['rib'],
+                                        opts['margin_h'], inner, span)
+        return _checked(slotcore.make_slots(
+            wall, width, opts['rib'], opts['margin_h'], opts['margin_v'],
+            opts['radius'], inner, MAX_SLOTS, span), opts, width)
 
     if not patch.round:
         o, n = patch.origin, patch.n
@@ -269,8 +446,9 @@ def _patch_cutters(patch, opts):
         def locate(q):
             return _add(_add(o, u, q[0]), v, q[1]), into_flat
 
-        slots = fit(wall)
-        depths, _ = _measure(patch, slots, locate)
+        slots = fit(wall, _span(wall, opts))
+        _report(slots, opts)
+        depths, _ = _measure(patch.body, slots, locate, lambda s: patch)
         return [(s.profile(), (_add(o, u, s.u), u, v, n), -d - OVER, OVER)
                 for s, d in zip(slots, depths)]
 
@@ -294,16 +472,19 @@ def _patch_cutters(patch, opts):
 
     wall = slotcore.Wall([slotcore.unroll([unrolled(p) for p in lp], r)
                           for lp in loops], 2 * math.pi * r)
-    slots = fit(wall, r)
-    depths, typical = _measure(patch, slots, locate)
+    span = _span(wall, opts)
+    slots = fit(wall, span, r)
+    depths, typical = _measure(patch.body, slots, locate, lambda s: patch)
+    typical = typical[patch]
     if patch.sign > 0:
         # Outside picked: now that the inside radius is known, space the
         # slots for it.
         if r - 1.5 * typical < 0.05 * r:
             raise slotcore.SlotError('The cylinder is solid, or its wall is '
                                      'too thick to cut.')
-        slots = fit(wall, r - typical)
-        depths, _ = _measure(patch, slots, locate)
+        slots = fit(wall, span, r - typical)
+        depths, _ = _measure(patch.body, slots, locate, lambda s: patch)
+    _report(slots, opts)
 
     cutters = []
     for s, d in zip(slots, depths):
@@ -431,38 +612,55 @@ def _cut(design, body, cutters):
 
 
 def _apply(inputs):
-    """Run the command. Returns (number of slots, messages)."""
+    """Run the command. Returns (number of slots, messages, slot widths that
+    were worked out)."""
     design = adsk.fusion.Design.cast(_app.activeProduct)
     if not design:
-        return 0, ['Open a design first.']
+        return 0, ['Open a design first.'], []
     _last.update({k: inputs.itemById(k).value for k in _last})
     opts = dict(_last)
     if opts['full']:
-        opts['radius'] = opts['width'] / 2
+        opts['radius'] = math.inf      # limited to half the slot width
 
     # Work everything out before cutting: a cut invalidates the faces.
     jobs, messages, total = [], [], 0
-    for patch in _collect(inputs.itemById('faces')):
-        try:
-            cutters = _patch_cutters(patch, opts)
-        except slotcore.SlotError as e:
-            text = 'Skipped a face of {}: {}'.format(patch.body.name, e)
-            if text not in messages:
-                messages.append(text)
-            continue
+
+    def note(text):
+        if text not in messages:
+            messages.append(text)
+
+    opts.update(note=note, widths=[])
+    walls = []             # (body, cutters)
+    for group in _collect(inputs.itemById('faces'), opts['tangent']):
+        whole = group.single()
+        patches = [whole]
+        if not whole:
+            try:
+                walls.append((group.body, _strip_cutters(group, opts)))
+                continue
+            except slotcore.SlotError as e:
+                note('Tangent faces of {} got separate rows: {}'.format(
+                    group.body.name, e))
+            patches = [g.single() for g in _join(group.parts, False)]
+        for patch in patches:
+            try:
+                walls.append((patch.body, _patch_cutters(patch, opts)))
+            except slotcore.SlotError as e:
+                note('Skipped a face of {}: {}'.format(patch.body.name, e))
+    for body, cutters in walls:
         total += len(cutters)
         for job in jobs:
-            if job[0] == patch.body:
+            if job[0] == body:
                 job[1].extend(cutters)
                 break
         else:
-            jobs.append((patch.body, cutters))
+            jobs.append((body, cutters))
     if total > MAX_SLOTS:
         return 0, ['{} slots is too many (the limit is {}). Use wider '
-                   'slots or fewer faces.'.format(total, MAX_SLOTS)]
+                   'slots or fewer faces.'.format(total, MAX_SLOTS)], []
     for body, cutters in jobs:
         _cut(design, body, cutters)
-    return total, messages
+    return total, messages, opts['widths']
 
 
 # --------------------------------------------------------------------------
@@ -485,11 +683,25 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             faces.addSelectionFilter('CylindricalFaces')
             faces.setSelectionLimits(1, 0)
 
+            by_count = inputs.addBoolValueInput(
+                'by_count', 'Set number of slots', True, '',
+                _last['by_count'])
+            by_count.tooltip = (
+                'Choose how many slots each face gets. Their width is worked '
+                'out so that the row fills the wall exactly, with the rib '
+                'width and horizontal margin you set.')
+            count = inputs.addIntegerSpinnerCommandInput(
+                'count', 'Number of slots', 1, MAX_SLOTS, 1, _last['count'])
+            count.tooltip = ('Slots in every face. Tangent faces that '
+                             'are joined count as one, faces with a gap '
+                             'between them do not.')
+            count.isVisible = _last['by_count']
             width = inputs.addValueInput(
                 'width', 'Slot width', 'mm',
                 adsk.core.ValueInput.createByReal(_last['width']))
             width.tooltip = ('Width of each slot. The height follows from '
                              'the wall and the vertical margin.')
+            width.isVisible = not _last['by_count']
             rib = inputs.addValueInput(
                 'rib', 'Rib width', 'mm',
                 adsk.core.ValueInput.createByReal(_last['rib']))
@@ -502,7 +714,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                     vid, name, 'mm',
                     adsk.core.ValueInput.createByReal(_last[vid]))
                 margin.tooltip = (
-                    'Material left {}, up to the edges of the selected face '
+                    'Material left {}, up to the edges of the selected wall '
                     'and any existing holes. Make it larger than the wall '
                     'thickness, or the slots run into the neighbouring '
                     'wall.'.format(where))
@@ -520,12 +732,19 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
             turn.tooltip = (
                 'Slots on flat faces follow the Z axis. Turn this on if they '
                 'come out sideways, for instance in a design where Y is up. '
-                'Slots on cylinders always run along the axis.')
+                'Slots on cylinders, and on flat faces joined to one, always '
+                'run along the axis.')
+            tangent = inputs.addBoolValueInput(
+                'tangent', 'Join tangent faces', True, '', _last['tangent'])
+            tangent.tooltip = (
+                'Selected faces that run smoothly into each other, such as a '
+                'flat wall and its rounded end, get one continuous row. Turn '
+                'off to give each its own row, with a margin between them.')
             prev = inputs.addBoolValueInput('preview', 'Preview', True, '',
                                             _last['preview'])
             prev.tooltip = ('Show the result while you change settings. Turn '
                             'it off if many slots make this slow.')
-            inputs.addTextBoxCommandInput('info', 'Result', '-', 3, True)
+            inputs.addTextBoxCommandInput('info', 'Result', '-', 4, True)
 
             for cls, event in ((ExecuteHandler, cmd.execute),
                                (PreviewHandler, cmd.executePreview),
@@ -541,7 +760,7 @@ class CommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 class ExecuteHandler(adsk.core.CommandEventHandler):
     def notify(self, args):
         try:
-            count, messages = _apply(args.command.commandInputs)
+            count, messages, _ = _apply(args.command.commandInputs)
             if not count:
                 args.executeFailed = True
                 args.executeFailedMessage = '\n'.join(
@@ -562,8 +781,14 @@ class PreviewHandler(adsk.core.CommandEventHandler):
             info.text = 'Preview is off'
             return
         try:
-            count, messages = _apply(inputs)
-            info.text = '\n'.join(['{} slots'.format(count)] + messages)
+            count, messages, widths = _apply(inputs)
+            lines = ['{} slots'.format(count)]
+            if widths:
+                sizes = sorted({'{:.2f}'.format(w * 10) for w in widths},
+                               key=float)
+                lines[0] += ', {} mm wide'.format(
+                    ' to '.join(sizes[:1] + sizes[1:][-1:]))
+            info.text = '\n'.join(lines + messages)
             # A clean preview is kept as the result. Otherwise OK runs the
             # full command again, which reports what went wrong.
             args.isValidResult = count > 0 and not messages
@@ -577,6 +802,10 @@ class ChangedHandler(adsk.core.InputChangedEventHandler):
             if args.input.id == 'full':
                 args.inputs.itemById('radius').isVisible = \
                     not args.input.value
+            elif args.input.id == 'by_count':
+                on = args.input.value
+                args.inputs.itemById('count').isVisible = on
+                args.inputs.itemById('width').isVisible = not on
         except Exception:
             _ui.messageBox('Failed:\n{}'.format(traceback.format_exc()))
 
@@ -586,10 +815,15 @@ class ValidateHandler(adsk.core.ValidateInputsEventHandler):
         try:
             inputs = args.inputs
             ok = inputs.itemById('faces').selectionCount > 0
+            by_count = inputs.itemById('by_count').value
+            if by_count:
+                ok = ok and inputs.itemById('count').value >= 1
             for vid, least in (('width', 0.05), ('rib', 0.01),
                                ('margin_h', 0.01), ('margin_v', 0.01),
                                ('radius', 0.0)):
                 if vid == 'radius' and inputs.itemById('full').value:
+                    continue
+                if vid == 'width' and by_count:
                     continue
                 v = inputs.itemById(vid)
                 ok = ok and v.isValidExpression and v.value >= least - 1e-9

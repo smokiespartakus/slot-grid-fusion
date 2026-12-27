@@ -6,7 +6,7 @@
 	"description": {
 		"": "Cuts a row of vertical rounded slots through selected flat or cylindrical walls, keeping a solid margin along the edges."
 	},
-	"version": "0.2.0",
+	"version": "0.7.0",
 	"runOnStartup": true,
 	"supportedOS": "windows|mac",
 	"editEnabled": true
